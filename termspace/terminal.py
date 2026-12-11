@@ -4,6 +4,7 @@ import os
 import re
 
 from . import appearance, model, themes
+from .assist_view import Assistance, FD, SOURCE, child_channel
 from .dialogs import ask, message
 from .native import Gdk, Gio, GLib, GObject, Gtk, Vte
 
@@ -33,6 +34,8 @@ class Session:
         self.pasting: Gio.Cancellable | None = None
         self.paste_dialog = None
         self.terminal = terminal = Vte.Terminal(hexpand=True, vexpand=True)
+        self.assistance = Assistance(self)
+        self.assist_pending = None
         terminal.set_enable_sixel(False)
         terminal.set_scroll_on_keystroke(True)
         terminal.set_mouse_autohide(True)
@@ -57,6 +60,7 @@ class Session:
             self.spawn(startup)
 
     def configure(self, settings: dict) -> None:
+        self.assistance.configure(settings)
         terminal = self.terminal
         profile = self.profile
         terminal.set_allow_hyperlink(settings["hyperlinks"])
@@ -93,17 +97,34 @@ class Session:
             self.changed()
             return
         # VTE can fall back after chdir failure. env fails closed before executing the shell.
-        argv = ["/usr/bin/env", f"--chdir={self.cwd}", "--", self.shell, *self.profile["arguments"]]
+        arguments = self.profile["arguments"]
+        environment = self.profile["environment"]
+        channel = child_channel(self.shell, arguments, startup, environment, self.assistance.options)
+        if channel:
+            self.assist_pending, child = channel
+            arguments = ["--rcfile", str(SOURCE / "assist.bash")]
+            environment = environment | {"TERMSPACE_ASSIST_PID": str(os.getpid()),
+                                         "TERMSPACE_ASSIST_HISTORY": str(int(self.assistance.options["history"]))}
+        argv = ["/usr/bin/env", f"--chdir={self.cwd}", "--", self.shell, *arguments]
         if startup:
             argv.extend(["-c", startup])
-        environ = [f"{key}={value}" for key, value in self.profile["environment"].items()]
+        environ = [f"{key}={value}" for key, value in environment.items()]
         flags = Vte.PtyFlags.NO_LASTLOG | Vte.PtyFlags.NO_UTMP | Vte.PtyFlags.NO_WTMP
         try:
             # Noble's PyGObject requires the child_setup_data slot even when unused.
             spawn_flags = GLib.SpawnFlags(Vte.SPAWN_NO_SYSTEMD_SCOPE)
-            self.terminal.spawn_async(flags, self.cwd, argv, environ, spawn_flags,
-                                      None, None, 5000, self.spawning, self.spawned, None)
+            if channel:
+                self.terminal.spawn_with_fds_async(flags, self.cwd, argv, environ, [child.fileno()], [FD],
+                                                   spawn_flags, None, None, 5000, self.spawning, self.spawned, None)
+                # VTE owns the transferred descriptor once the call succeeds.
+                child.detach()
+            else:
+                self.terminal.spawn_async(flags, self.cwd, argv, environ, spawn_flags,
+                                          None, None, 5000, self.spawning, self.spawned, None)
         except (GLib.Error, TypeError):
+            if self.assist_pending:
+                self.assist_pending.close()
+                self.assist_pending = None
             self.state = "failed"
             self.changed()
 
@@ -113,9 +134,16 @@ class Session:
         self.pid = pid if pid >= 0 and self.exit_status is None else None
         if self.exit_status is None:
             self.state = "failed" if error or pid < 0 else "running"
+        if self.assist_pending:
+            pending, self.assist_pending = self.assist_pending, None
+            if self.pid and self.assistance.options["enabled"] and self.assistance.options["bash"]:
+                self.assistance.watch(pending)
+            else:
+                pending.close()
         self.changed()
 
     def exited(self, _terminal, status: int) -> None:
+        self.assistance.disconnect()
         self.pid = None
         self.exit_status = status
         self.state = "exited"
@@ -134,6 +162,10 @@ class Session:
     def close(self) -> None:
         self.closed = True
         self.spawning.cancel()
+        if self.assist_pending:
+            self.assist_pending.close()
+            self.assist_pending = None
+        self.assistance.close()
         if self.pasting:
             self.pasting.cancel()
         if self.paste_dialog:
@@ -145,7 +177,10 @@ class Session:
         self.terminal.remove_controller(self.mouse)
         terminal = self.terminal
         if parent := terminal.get_parent():
-            parent.remove(terminal)
+            if isinstance(parent, Gtk.Overlay):
+                parent.set_child(None)
+            else:
+                parent.remove(terminal)
         # Noble's GTK4 VTE handles PTY closure and reaping in widget disposal.
         terminal.run_dispose()
 
@@ -157,7 +192,7 @@ class Session:
         if key in (Gdk.KEY_Insert, Gdk.KEY_KP_Insert) and modifiers & SHIFT:
             self.paste(primary=not bool(modifiers & CONTROL))
             return True
-        return False
+        return self.assistance.key(key, modifiers)
 
     def middle(self, gesture, *_args) -> None:
         gesture.set_state(Gtk.EventSequenceState.CLAIMED)
@@ -167,6 +202,7 @@ class Session:
         root = self.terminal.get_root()
         if self.closed or root is None or self.state != "running" or self.pasting or self.paste_dialog:
             return
+        self.assistance.invalidate()
         clipboard = self.terminal.get_primary_clipboard() if primary else self.terminal.get_clipboard()
         cancel = self.pasting = Gio.Cancellable.new()
         content = bytearray()

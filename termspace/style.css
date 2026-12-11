@@ -2,6 +2,8 @@ window$scope { background: $window; color: $text; }
 $root.dialog, $root.dialog .dialog-action-box { background: $dialog; }
 $root.app-header, $root.terminal-tabs > header, $root.status-bar,
 $root.search-bar, $root.search-status { background: $header; color: $text; }
+$root .workspace-side-panel { background: $window; color: $text; }
+$root .workspace-current { font-weight: 700; }
 $root.app-header {
   padding: 3px 8px;
   min-height: 36px;
@@ -93,3 +95,13 @@ window$scope.translucent-terminal,
 window$scope.translucent-terminal .terminal-tabs,
 window$scope.translucent-terminal .terminal-tabs > stack,
 window$scope.translucent-terminal vte-terminal { background: transparent; }
+
+$root.assist-popup, $root.assist-plain {
+    background-color: $tab;
+    color: $text;
+    padding: 4px 8px;
+}
+$root.assist-popup {
+    border: 1px solid $border;
+    border-radius: 5px;
+}

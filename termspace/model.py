@@ -8,7 +8,7 @@ import stat
 import unicodedata
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
-from uuid import uuid4
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from . import themes
 
@@ -19,6 +19,11 @@ LIMITS = {"windows": 6, "tabs": 16, "panes": 48, "depth": 8,
 PASTE_LIMIT = 65_536
 SHELLS = {"Bash": "/bin/bash", "Zsh": "/usr/bin/zsh", "Fish": "/usr/bin/fish"}
 DEFAULT_PROFILE = "Default Shell"
+NAVIGATION_SHORTCUTS = {
+    "workspace-switcher": "<Ctrl><Alt>w", "workspace-sidebar": "<Ctrl><Shift>b",
+    "notebook-sidebar": "<Ctrl><Alt>m", "notebook-new": "<Ctrl><Alt>n",
+    "notebook-search": "<Ctrl><Alt>f", "notebook-preview": "<Ctrl><Alt>p",
+}
 SHORTCUTS = {
     "new-window": "<Ctrl><Shift>n", "new-tab": "<Ctrl><Shift>t",
     "split-h": "<Ctrl><Shift>d", "split-v": "<Ctrl><Shift>e",
@@ -29,7 +34,19 @@ SHORTCUTS = {
     "prev-tab": "<Ctrl><Shift>Tab", "focus-left": "<Alt>Left",
     "focus-right": "<Alt>Right", "focus-up": "<Alt>Up", "focus-down": "<Alt>Down",
     "zoom-in": "<Ctrl>plus", "zoom-out": "<Ctrl>minus", "zoom-reset": "<Ctrl>0",
-    "fullscreen": "F11",
+    "fullscreen": "F11", **NAVIGATION_SHORTCUTS,
+}
+ASSIST_SHORTCUTS = {"accept": "Right", "word": "<Ctrl>Right", "fix": "<Alt>Return",
+                    "dismiss": "Escape", "previous": "Up", "next": "Down", "choose": "<Ctrl><Shift>F8"}
+ASSIST_RANGES = {"opacity": (10, 100), "minimum": (1, 12), "debounce": (0, 250),
+                 "candidates": (1, 8), "confidence": (50, 100)}
+ASSIST_CHOICES = {"indicator": ("Compact", "Off"), "popup": ("Compact", "Plain")}
+ASSISTANCE = {
+    "enabled": False, "bash": False, "inline": True, "history": True, "context": True,
+    "paths": True, "typos": True, "failed": True, "multiple": True,
+    "color": "", "opacity": 40, "indicator": "Compact", "popup": "Compact",
+    "minimum": 2, "debounce": 18, "candidates": 4, "confidence": 80,
+    "shortcuts": ASSIST_SHORTCUTS,
 }
 THEMES = (*themes.NAMES, *themes.ALIASES)
 SETTINGS = {
@@ -39,7 +56,9 @@ SETTINGS = {
     "confirm_close": True, "hyperlinks": False, "restore_layout": False,
     "inherit_directory": True, "split_direction": "left-right",
     "default_workspace": "", "default_profile": DEFAULT_PROFILE,
-    "default_directory": "", "shortcuts": SHORTCUTS, "limits": LIMITS,
+    "default_directory": "", "shortcuts": SHORTCUTS, "limits": LIMITS, "assistance": ASSISTANCE,
+    "workspace_sidebar": False, "workspace_sidebar_width": 230,
+    "notebook_sidebar": False, "notebook_sidebar_width": 340,
 }
 PROFILE = {
     "shell": "", "arguments": [], "working_directory": "", "font": "Monospace",
@@ -48,6 +67,9 @@ PROFILE = {
     "accent": "", "environment": {}, "startup_commands": [],
 }
 COLOR = re.compile(r"#[0-9a-fA-F]{6}\Z")
+IDENTIFIER = re.compile(r"[a-f0-9]{32}\Z")
+SYMBOLIC_ICON = re.compile(r"[a-z][a-z0-9-]{0,55}-symbolic\Z")
+WORKSPACE_LOCAL = {"id", "pinned", "last_opened", "order"}
 VARIABLE = re.compile(r"[A-Za-z_][A-Za-z_0-9]{0,63}\Z", re.ASCII)
 SECRET = re.compile(r"PASSWORD|PASSWD|TOKEN|SECRET|CREDENTIAL|PRIVATE_KEY|API_?KEY", re.I)
 EXECUTION_ENV = re.compile(r"^(PATH$|LD_|DYLD_|PYTHON|BASH_ENV$|ENV$|ZDOTDIR$|GCONV_PATH$|PERL|RUBY|NODE_|GI_TYPELIB_PATH$)")
@@ -235,6 +257,25 @@ def theme_document(data: dict) -> tuple[str, dict]:
     return label(data.get("name")), custom_theme(data.get("theme"))
 
 
+def assistance(data: dict) -> dict:
+    mapping(data, set(ASSISTANCE))
+    result = ASSISTANCE | data
+    for key, value in result.items():
+        if type(ASSISTANCE[key]) is bool:
+            require(type(value) is bool, "Invalid assistance toggle.")
+        elif key in ASSIST_RANGES:
+            integer(value, *ASSIST_RANGES[key])
+        elif key in ASSIST_CHOICES:
+            require(value in ASSIST_CHOICES[key], "Invalid assistance appearance.")
+    if result["color"] != "":
+        color(result["color"])
+    mapping(result["shortcuts"], set(ASSIST_SHORTCUTS))
+    result["shortcuts"] = ASSIST_SHORTCUTS | result["shortcuts"]
+    for shortcut in result["shortcuts"].values():
+        string(shortcut, 48)
+    return result
+
+
 def settings(data: dict) -> dict:
     mapping(data, set(SETTINGS))
     result = SETTINGS | data
@@ -243,6 +284,8 @@ def settings(data: dict) -> dict:
     theme_name(result["app_theme"])
     appearance(result["appearance"])
     integer(result["background_opacity"], 0, 100)
+    integer(result["workspace_sidebar_width"], 155, 420)
+    integer(result["notebook_sidebar_width"], 155, 640)
     for key, default in SETTINGS.items():
         if type(default) is bool:
             require(type(result[key]) is bool, "Invalid setting toggle.")
@@ -259,6 +302,7 @@ def settings(data: dict) -> dict:
     result["shortcuts"] = SHORTCUTS | result["shortcuts"]
     for value in result["shortcuts"].values():
         string(value, 48)
+    result["assistance"] = assistance(result["assistance"])
     return result
 
 
@@ -278,7 +322,7 @@ def leaves(tree: dict):
 
 def workspace(data: dict, limits: dict = LIMITS, *, imported: bool = False) -> dict:
     mapping(data, {"schema_version", "name", "window_title", "tabs", "width", "height", "maximized",
-                   "terminal_theme", "appearance"})
+                   "terminal_theme", "appearance", "icon", "accent", "group"} | WORKSPACE_LOCAL)
     require(type(data.get("schema_version")) is int and data["schema_version"] == 1,
             "Unsupported workspace schema.")
     seen: set[str] = set()
@@ -325,12 +369,40 @@ def workspace(data: dict, limits: dict = LIMITS, *, imported: bool = False) -> d
                           "terminal_theme": theme_name(tab.get("terminal_theme", ""))})
     maximized = data.get("maximized", False)
     require(type(maximized) is bool, "Invalid maximized setting.")
+    metadata = {}
+    if "id" in data:
+        metadata["id"] = identifier(data["id"])
+    if "pinned" in data:
+        require(type(data["pinned"]) is bool, "Invalid workspace pin.")
+        metadata["pinned"] = data["pinned"]
+    if "last_opened" in data:
+        metadata["last_opened"] = integer(data["last_opened"], 0, 253402300799)
+    if "order" in data:
+        metadata["order"] = integer(data["order"], 0, 127)
+    if imported:
+        metadata.clear()
+    for key, validate in (("accent", color), ("group", lambda value: label(value, empty=True))):
+        if key in data:
+            metadata[key] = validate(data[key])
+    if "icon" in data:
+        icon = string(data["icon"], 65)
+        require(not icon or SYMBOLIC_ICON.fullmatch(icon), "Use an installed symbolic icon name.")
+        metadata["icon"] = icon
     return {"schema_version": 1, "name": label(data.get("name")),
             "window_title": label(data.get("window_title", ""), empty=True), "tabs": validated,
             "width": integer(data.get("width", 1100), 420, 8192),
             "height": integer(data.get("height", 700), 280, 8192), "maximized": maximized,
             "terminal_theme": theme_name(data.get("terminal_theme", "")),
-            "appearance": appearance(data.get("appearance", {}))}
+            "appearance": appearance(data.get("appearance", {})), **metadata}
+
+
+def identifier(value: object) -> str:
+    require(type(value) is str and bool(IDENTIFIER.fullmatch(value)), "Invalid storage identifier.")
+    return value
+
+
+def workspace_id(data: dict) -> str:
+    return data.get("id") or uuid5(NAMESPACE_URL, "termspace:legacy:" + data["name"]).hex
 
 
 def decode(raw: bytes, limit: int) -> dict:

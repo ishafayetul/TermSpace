@@ -91,6 +91,8 @@ def accelerator_map(values: dict) -> dict:
                      or mods and not mods & (control | alt))
         pair = (key, mods)
         model.require(valid and key and not protected, f"Shortcut for {action.replace('-', ' ')} is reserved or invalid.")
+        if pair in result and model.NAVIGATION_SHORTCUTS.get(action) == accelerator:
+            continue  # Keep the binding from an older configuration.
         model.require(pair not in result, "Two actions use the same shortcut, including keyboard aliases.")
         result[pair] = action
     return result
@@ -155,7 +157,7 @@ def preferences(app, parent):
     dialog = Gtk.Dialog(title="TermSpace Settings", transient_for=parent, modal=True, destroy_with_parent=True)
     dialog.add_css_class("settings-dialog")
     dialog.set_default_size(735, 570)
-    stack = Gtk.Notebook()
+    stack = Gtk.Notebook(scrollable=True)
     dialog.get_content_area().append(stack)
     data = app.settings
     fonts = appearance_form(app, dialog, parent)
@@ -211,6 +213,8 @@ def preferences(app, parent):
         limits.add(key, key.replace("_", " ").capitalize(), value,
                    bounds=({"file_bytes": 4096, "scrollback": 0}.get(key, 1), model.HARD_LIMITS[key]))
     stack.append_page(limits.scroll(), Gtk.Label(label="Limits"))
+    assist = assistance_form(app)
+    stack.insert_page(assist.scroll(), Gtk.Label(label="Intelligent Command Assistance"), 4)
     dialog.add_button("Cancel", Gtk.ResponseType.CANCEL)
     dialog.add_button("Save settings", 1)
 
@@ -230,7 +234,8 @@ def preferences(app, parent):
             overrides = {key: value for key, value in font_data.items()
                          if key in app.settings["appearance"] or value != themes.APPEARANCE[key]}
             new = model.settings(app.settings | changes | {"shortcuts": shortcuts.values(), "limits": limits.values(),
-                                                            "appearance": overrides, "background_opacity": opacity})
+                                                            "appearance": overrides, "background_opacity": opacity,
+                                                            "assistance": assist.values()})
             app.save_settings(new)
         except (model.Invalid, OSError) as exc:
             app.error(dialog, "Could not save settings", exc)
@@ -239,6 +244,68 @@ def preferences(app, parent):
 
     dialog.connect("response", response)
     dialog.present()
+
+
+def assistance_form(app):
+    from .layout import panes
+
+    form = Form()
+    options = app.settings["assistance"]
+    labels = {
+        "enabled": "Enable command assistance", "bash": "Allow TermSpace integration in new Bash panes",
+        "inline": "Inline autosuggestions", "history": "Suggestions from existing shell history",
+        "context": "Contextual subcommands and options", "paths": "Filesystem suggestions",
+        "typos": "SmartFix while typing", "failed": "SmartFix after failed commands",
+        "multiple": "Multiple candidates", "color": "Ghost text color (#RRGGBB, blank follows theme)",
+        "opacity": "Ghost text opacity (%)", "indicator": "Correction indicator", "popup": "Candidate panel",
+        "minimum": "Minimum typed characters", "debounce": "Debounce (ms)",
+        "candidates": "Maximum candidates", "confidence": "SmartFix confidence threshold",
+    }
+    for name, label in labels.items():
+        form.add(name, label, options[name], choices=model.ASSIST_CHOICES.get(name),
+                 bounds=model.ASSIST_RANGES.get(name))
+    for name, shortcut in options["shortcuts"].items():
+        form.add("key-" + name, "Shortcut · " + name.capitalize(), shortcut)
+    note = Gtk.Label(label="New Bash panes use the bundled integration with your regular .bashrc. "
+                           "Sensitive suggestions, remote sessions and interactive programs are excluded. "
+                           "Use GTK shortcut notation. Clear a shortcut field to disable it.",
+                     xalign=0, wrap=True, max_width_chars=56)
+    row = len(form.rows)
+    form.grid.attach(note, 0, row, 2, 1)
+    controls = Gtk.Box(spacing=8)
+    form.grid.attach(controls, 0, row + 1, 2, 1)
+
+    def restore(*_args):
+        values = model.ASSISTANCE | {"key-" + name: value for name, value in model.ASSIST_SHORTCUTS.items()}
+        for name, (widget, _) in form.rows.items():
+            value = values[name]
+            if isinstance(widget, Gtk.Switch):
+                widget.set_active(value)
+            elif isinstance(widget, Gtk.DropDown):
+                widget.set_selected(model.ASSIST_CHOICES[name].index(value))
+            elif isinstance(widget, Gtk.SpinButton):
+                widget.set_value(value)
+            else:
+                widget.set_text(value)
+
+    def clear(*_args):
+        for window in app.windows():
+            for tab in window.tabs:
+                for pane in panes(tab.tree):
+                    pane.session.assistance.clear_cache()
+
+    for text, callback in (("Restore defaults", restore), ("Clear suggestion cache", clear)):
+        button = Gtk.Button(label=text)
+        button.connect("clicked", callback)
+        controls.append(button)
+
+    def values():
+        result = {name: form.rows[name][1]() for name in labels}
+        result["shortcuts"] = {name: form.rows["key-" + name][1]() for name in model.ASSIST_SHORTCUTS}
+        return result
+
+    form.values = values
+    return form
 
 
 AUTOMATIC = "Automatic (monospace)"

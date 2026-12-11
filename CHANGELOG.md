@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.2.0
+
+- Added a local Developer Notebook with workspace and global notes, Markdown preview, templates, and terminal text capture.
+- Added the workspace sidebar and quick switcher for active, recent, pinned, and saved workspaces.
+- Added opt-in Bash 5.2 command assistance with editable suggestions and SmartFix.
+- Released an amd64 package for Ubuntu 24.04 LTS.
+
 ## 1.1.0
 
 - Redesigned the GTK interface around Tokyo Night with clearer tabs, pane headers, focus borders, and workspace status.

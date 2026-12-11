@@ -6,6 +6,7 @@ import subprocess
 import tempfile
 import time
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
@@ -16,7 +17,7 @@ from termspace.store import Store
 try:
     from termspace.application import Application
     from termspace.layout import panes
-    from termspace.native import Gdk, GLib, Gtk, Pango, Vte
+    from termspace.native import Gdk, Gio, GLib, Gtk, Pango, Vte
     from termspace.preferences import accelerator_map
     from termspace.terminal import Session
     Gtk.init_check()
@@ -96,6 +97,38 @@ def xevents(window, *, keys=(), click=None, drag=None):
         x11.XSync(display, False)
     finally:
         x11.XCloseDisplay(display)
+
+
+@contextmanager
+def wayland_input():
+    """Give an isolated headless Mutter compositor a keyboard and pointer."""
+    if not os.getenv("TERMSPACE_TEST_WAYLAND_INPUT"):
+        yield None
+        return
+    remote = "org.gnome.Mutter.RemoteDesktop"
+    session_interface = remote + ".Session"
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION)
+
+    def call(path, interface, name, args=None):
+        return bus.call_sync(remote, path, interface, name, args, None, Gio.DBusCallFlags.NONE, 3000, None)
+
+    path, = call("/org/gnome/Mutter/RemoteDesktop", remote, "CreateSession").unpack()
+    call(path, session_interface, "Start")
+
+    def key(keyval):
+        for pressed in (True, False):
+            call(path, session_interface, "NotifyKeyboardKeysym", GLib.Variant("(ub)", (keyval, pressed)))
+
+    try:
+        key(Gdk.KEY_Escape)
+        monitor = Gdk.Display.get_default().get_monitors().get_item(0).get_geometry()
+        for dx, dy in ((10000, 10000), (-monitor.width / 2, -monitor.height / 2)):
+            call(path, session_interface, "NotifyPointerMotionRelative", GLib.Variant("(dd)", (dx, dy)))
+        for pressed in (True, False):
+            call(path, session_interface, "NotifyPointerButton", GLib.Variant("(ib)", (272, pressed)))
+        yield key
+    finally:
+        call(path, session_interface, "Stop")
 
 
 @unittest.skipUnless(NATIVE, "GTK/VTE and a test display are required")
@@ -715,3 +748,411 @@ class NativeTests(unittest.TestCase):
         buttons["Restore Tokyo Night"].emit("clicked")
         self.assertEqual(self.app.app_theme_name(), themes.DEFAULT)
         self.assertEqual(self.app.available_themes()[picker.get_selected()], themes.DEFAULT)
+
+    @contextmanager
+    def assist_pane(self):
+        from termspace.assist_view import SOURCE
+
+        if not (SOURCE / "assist.so").is_file():
+            self.skipTest("Build the Bash adapter with scripts/build_assistance.sh")
+        with tempfile.TemporaryDirectory(dir=self.base) as home:
+            directory = Path(home)
+            (directory / ".bashrc").write_text("PS1='assist$ '\nunset -f command_not_found_handle\n"
+                                               "complete -W 'native-target' fixture\n")
+            for name in ("git", "docker", "ros2"):
+                script = directory / name
+                script.write_text("#!/bin/sh\nprintf 'EXECUTED(%s)\\n' \"$*\"\n")
+                script.chmod(0o700)
+            (directory / "Notes 日本語.txt").touch()
+            (directory / ("notes." * 17 + "日本語.txt")).touch()
+            (directory / "Project").mkdir()
+            (directory / "ProjectOther").mkdir()
+            self.app.save_profile("Assisted Bash", "", model.PROFILE | {"shell": "/bin/bash", "environment": {
+                "HOME": home, "HISTFILE": "/dev/null", "PATH": f"{home}:/usr/bin:/bin",
+            }})
+            self.app.save_settings(self.app.settings | {"assistance": model.ASSISTANCE | {"enabled": True, "bash": True},
+                                                       "default_profile": "Assisted Bash"})
+            tab = self.window.add_tab(cwd=home)
+            pane = tab.active
+            state = pane.session.assistance
+            until(lambda: state.sequence and pane.session.terminal.get_mapped())
+            self.window.present()
+            with wayland_input() as keyboard:
+                until(state.active)
+                yield pane, state, directory, keyboard
+
+    def test_17_inline_gtk_acceptance_native_keys_and_resize(self):
+        from termspace.assist_view import cells
+
+        with self.assist_pane() as (pane, state, directory, keyboard):
+            terminal = pane.session.terminal
+            until(lambda: "assist$ " in output(pane))
+            self.window.set_resizable(True)
+            columns, rows = terminal.get_column_count(), terminal.get_row_count()
+            width, height = self.window.get_default_size()
+            self.window.set_default_size(width, height + 80)
+            until(lambda: terminal.get_row_count() != rows)
+            self.assertEqual(terminal.get_column_count(), columns)
+            send(pane, "git sta")
+            until(lambda: state.canvas.get_visible())
+            self.assertEqual(state.ghost(), "tus")
+            self.assertEqual(output(pane).count("assist$ "), 1)
+            self.assertNotIn("git status", output(pane))
+            if os.getenv("TERMSPACE_TEST_XEVENTS"):
+                xevents(self.window, keys=(0xff0d,))
+            elif keyboard:
+                keyboard(Gdk.KEY_Return)
+            else:
+                send(pane, "\r")
+            until(lambda: "EXECUTED(sta)" in output(pane) and not state.line)
+            send(pane, "git sta")
+            until(lambda: state.canvas.get_visible())
+            if os.getenv("TERMSPACE_TEST_XEVENTS"):
+                xevents(self.window, keys=(0xff53,))
+            elif keyboard:
+                keyboard(Gdk.KEY_Right)
+            else:
+                self.assertTrue(state.key(Gdk.KEY_Right, Gdk.ModifierType(0)))
+            until(lambda: state.line == "git status")
+            self.assertNotIn("EXECUTED(status)", output(pane))
+            send(pane, "\r")
+            until(lambda: "EXECUTED(status)" in output(pane) and not state.line)
+            send(pane, "docker com")
+            until(lambda: state.canvas.get_visible())
+            self.assertTrue(state.key(Gdk.KEY_Right, Gdk.ModifierType.CONTROL_MASK))
+            until(lambda: state.line == "docker compose")
+            self.assertNotIn("EXECUTED(compose)", output(pane))
+            send(pane, "\x15fixture nat\t")
+            until(lambda: state.line == "fixture native-target ")
+            send(pane, "\x15cat Notes")
+            until(lambda: state.canvas.get_visible())
+            self.assertEqual(state.matches[0].text, "cat Notes\\ 日本語.txt")
+            self.assertEqual(list(cells("日A", 5, 4, 2, False)), [("日", 0, 3, 2), ("A", 2, 3, 1)])
+            before = terminal.get_column_count()
+            self.window.set_default_size(720, 440)
+            until(lambda: terminal.get_column_count() != before)
+            self.assertTrue(state.key(Gdk.KEY_Escape, Gdk.ModifierType(0)))
+            self.assertFalse(state.canvas.get_visible())
+            self.assertFalse(state.key(Gdk.KEY_Escape, Gdk.ModifierType(0)))
+            self.assertFalse(state.key(Gdk.KEY_Right, Gdk.ModifierType(0)))
+            send(pane, "\x15")
+            until(lambda: not state.line)
+            _, prompt_row = terminal.get_cursor_position()
+            wrapped = "cat " + "notes." * 17
+            send(pane, wrapped)
+            until(lambda: state.canvas.get_visible())
+            self.assertGreater(terminal.get_cursor_position()[1], prompt_row)
+            self.assertEqual(state.ghost(), "日本語.txt")
+            self.assertNotIn(wrapped + "日本語.txt", output(pane))
+            send(pane, "\x1b[D")
+            until(lambda: state.point == len(wrapped) - 1 and not state.canvas.get_visible())
+            self.assertFalse(state.key(Gdk.KEY_Right, Gdk.ModifierType(0)))
+            send(pane, "\x1b[C")
+            until(lambda: state.canvas.get_visible())
+            send(pane, "\x15cd Project\r")
+            until(lambda: state.context.cwd == str(directory / "Project"))
+
+    def test_18_smartfix_forged_osc_and_pane_isolation(self):
+        from termspace.assist_view import authenticated, keymap
+        import socket
+
+        with self.assist_pane() as (pane, first, directory, _keyboard):
+            send(pane, "dokcer ps -a")
+            until(lambda: first.panel.get_visible())
+            self.assertIn("docker ps -a", first.panel.get_text())
+            send(pane, "\r")
+            until(lambda: first.failed and first.panel.get_visible())
+            self.assertTrue(first.key(Gdk.KEY_Return, Gdk.ModifierType.ALT_MASK))
+            until(lambda: first.line == "docker ps -a")
+            self.assertNotIn("EXECUTED(ps -a)", output(pane))
+            send(pane, "\x15")
+            until(lambda: not first.line)
+            pane.session.terminal.feed(b"\x1b]133;D;127\x07\x1b]633;E;dokcer%20ps\x07")
+            until(lambda: pane.session.terminal.get_mapped())
+            self.assertFalse(first.fixes)
+            self.assertFalse(first.panel.get_visible())
+            second_pane = pane.tab.split(pane, "left-right")
+            if second_pane is None:
+                second_pane = pane.tab.active
+            second = second_pane.session.assistance
+            until(lambda: second.sequence and second.active())
+            send(second_pane, "ros2 topci list")
+            until(lambda: second.panel.get_visible())
+            self.assertEqual(second.fixes[0].text, "ros2 topic list")
+            self.assertFalse(first.key(Gdk.KEY_Return, Gdk.ModifierType.ALT_MASK))
+            self.assertTrue(second.key(Gdk.KEY_Return, Gdk.ModifierType.ALT_MASK))
+            until(lambda: second.line == "ros2 topic list")
+            self.assertEqual(first.line, "")
+            self.assertEqual(second.context.cwd, str(directory))
+            self.assertNotIn("EXECUTED(topic list)", output(second_pane))
+            send(second_pane, "\x15cd Pro")
+            until(lambda: len(second.matches) == 2 and second.canvas.get_visible())
+            modifiers = Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.SHIFT_MASK
+            self.assertTrue(second.key(Gdk.KEY_F8, modifiers))
+            self.assertTrue(second.key(Gdk.KEY_Down, Gdk.ModifierType(0)))
+            self.assertTrue(second.key(Gdk.KEY_Right, Gdk.ModifierType(0)))
+            until(lambda: second.line == "cd ProjectOther")
+            self.assertEqual(second.context.cwd, str(directory))
+            sender, receiver = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+            with sender, receiver:
+                receiver.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+                sender.send(b"E\0fake\0")
+                _, credentials, _, _ = receiver.recvmsg(64, socket.CMSG_SPACE(12))
+                self.assertFalse(authenticated(credentials, pane.session.pid))
+                self.assertTrue(authenticated(credentials, os.getpid()))
+            with self.assertRaises(model.Invalid):
+                keymap(model.ASSISTANCE | {"shortcuts": {"fix": "<Alt>Right"}}, self.app.keys)
+            with self.assertRaises(model.Invalid):
+                keymap(model.ASSISTANCE | {"shortcuts": {"fix": "<Ctrl>c"}}, self.app.keys)
+
+    def test_workspace_navigation_keeps_live_panes_and_review(self):
+        session = self.pane.session
+        pid = session.pid
+        nav = self.window.workspace_navigation
+        nav.toggle()
+        self.assertTrue(nav.panel.widget.get_visible())
+        until(lambda: nav.container.get_width() > 460)
+        nav.container.set_position(255)
+        until(lambda: self.app.config.load()["settings"]["workspace_sidebar_width"] == 255)
+        if os.getenv("TERMSPACE_TEST_XEVENTS"):
+            handle = nav.container.get_first_child().get_next_sibling()
+            until(lambda: handle.get_width() > 1)
+            _, bounds = handle.compute_bounds(self.window)
+            sx, sy = self.window.get_surface_transform()
+            xevents(self.window, drag=(int(bounds.get_x() + bounds.get_width() / 2 + sx),
+                                       int(bounds.get_y() + bounds.get_height() / 2 + sy), 30, 0))
+            until(lambda: self.app.config.load()["settings"]["workspace_sidebar_width"] == 285)
+        nav.toggle()
+        self.assertEqual(session.pid, pid)
+        self.assertIs(self.window.current().active.session, session)
+
+        old = self.window.snapshot("Legacy Robotics")
+        self.app.transaction(lambda value: value["workspaces"].update({old["name"]: old}))
+        nav.search.set_text("lgc Rbt")
+        self.assertEqual(nav.list.get_selected_row().workspace, old["name"])
+        ident = model.workspace_id(old)
+        self.app.workspace_metadata(self.window, old["name"], pinned=True)
+        nav.activate_row(nav.list.get_selected_row())
+        target = next(window for window in self.app.windows() if window is not self.window)
+        until(lambda: target.current().active.session.state == "running")
+        self.assertGreater(self.app.catalog["workspaces"][old["name"]]["last_opened"], 0)
+        self.assertEqual(target.workspace_id, ident)
+        self.assertIs(self.app.activate_workspace(old["name"], self.window), target)
+        self.assertEqual(len(self.app.windows()), 2)
+        self.app.put_workspace(dict(old, name="Renamed"), replace=old["name"])
+        self.assertEqual(target.workspace_name, "Renamed")
+        self.assertEqual(model.workspace_id(self.app.catalog["workspaces"]["Renamed"]), ident)
+        self.assertTrue(self.app.config.load()["workspaces"]["Renamed"]["pinned"])
+
+        reviewed = self.window.snapshot("Reviewed navigation")
+        reviewed["tabs"][0]["layout"]["startup_commands"] = ["printf REVIEW_REQUIRED"]
+        self.app.put_workspace(reviewed)
+        self.app.save_settings(self.app.settings | {"confirm_close": False})
+        self.app.activate_workspace(reviewed["name"], self.window, mode="current")
+        dialogs(self.window, "Review workspace startup commands")[0].response(2)
+        dialogs(self.window, "Close terminal sessions?")[0].response(Gtk.ResponseType.CANCEL)
+        self.assertEqual(session.pid, pid)
+        self.assertIs(self.window.current().active.session, session)
+
+    def test_notebook_autosaves_without_restarting_terminal(self):
+        from termspace.notebook import GLOBAL
+
+        panel = self.window.notebook_panel
+        pid = self.pane.session.pid
+        self.assertFalse(self.app.notes.root.exists() and panel.loaded)
+        panel.set_visible(True)
+        panel.create("Environment", "## Setup\nRun tests.")
+        ident = panel.ident
+        panel.buffer.set_text("## Workflow\nRun the GTK suite.")
+        until(lambda: self.app.notes.load(GLOBAL)[ident]["body"].endswith("GTK suite."))
+        panel.show_preview()
+        preview = panel.preview.get_buffer()
+        self.assertIn("Workflow", preview.get_text(*preview.get_bounds(), False))
+        self.assertTrue(panel.set_visible(False))
+        self.assertEqual(self.pane.session.pid, pid)
+        self.assertIs(self.window.current().active, self.pane)
+
+        self.app.put_workspace(self.window.snapshot("Notebook Workspace"))
+        self.app.activate_workspace("Notebook Workspace", self.window)
+        target = next(window for window in self.app.windows() if window is not self.window)
+        local = target.notebook_panel
+        local.set_visible(True)
+        self.assertEqual(local.notes, {})
+        local.create("Local Notes", "Layout documentation")
+        self.app.put_workspace(target.snapshot("Notebook Renamed"), replace="Notebook Workspace")
+        local_id = local.ident
+        self.assertEqual(self.app.notes.load(target.workspace_id)[local_id]["title"], "Local Notes")
+        local.change_scope(GLOBAL)
+        self.assertIn(ident, local.notes)
+
+    def test_notebook_conflict_and_credential_save_review(self):
+        from termspace.notebook import GLOBAL
+
+        panel = self.window.notebook_panel
+        panel.set_visible(True)
+        panel.create("Review")
+        ident, revision = panel.ident, panel.revision
+        panel.buffer.set_text("API_TOKEN=synthetic-fixture")
+        self.assertFalse(panel.flush())
+        self.assertEqual(self.app.notes.load(GLOBAL)[ident]["body"], "")
+        panel.save_now()
+        dialogs(self.window, "Possible credentials")[0].response(2)
+        self.assertEqual(self.app.notes.load(GLOBAL)[ident]["body"], "[REDACTED]")
+        self.assertNotEqual(revision, panel.revision)
+        self.app.notes.save(GLOBAL, ident, panel.revision, {"body": "Other window."})
+        panel.buffer.set_text("Draft")
+        self.assertFalse(panel.flush())
+        self.assertIn("another window", panel.status.get_text())
+        self.assertFalse(panel.set_visible(False))
+        self.assertEqual(self.app.notes.load(GLOBAL)[ident]["body"], "Other window.")
+
+    def test_notebook_terminal_capture_is_explicit(self):
+        from termspace.notebook import GLOBAL
+
+        self.pane.capture("Terminal output")
+        self.assertFalse(self.window.notebook_panel.panel.widget.get_visible())
+        send(self.pane, "printf 'NOTE%s\\n' '_CAPTURE'\n")
+        until(lambda: "NOTE_CAPTURE" in output(self.pane))
+        self.pane.session.terminal.select_all()
+        self.pane.capture("Terminal output")
+        dialogs(self.window, "Create note from selection")[0].response(1)
+        panel = self.window.notebook_panel
+        body = self.app.notes.load(GLOBAL)[panel.ident]["body"]
+        self.assertIn("NOTE_CAPTURE", body)
+        self.assertTrue(body.startswith("```text\n"))
+
+    def test_notebook_command_insertion_requires_empty_verified_prompt(self):
+        from termspace import notebook
+
+        with self.assist_pane() as (pane, state, _directory, _keyboard):
+            panel = self.window.notebook_panel
+            panel.set_visible(True)
+            panel.create("Git command", notebook.fenced("git status", "sh"))
+            panel.buffer.place_cursor(panel.buffer.get_iter_at_offset(12))
+            self.assertTrue(state.notebook_can_insert("git status"))
+            self.assertFalse(state.notebook_can_insert("git status\n"))
+            panel.command_actions()
+            dialogs(self.window, "Reuse saved command")[0].response(1)
+            if os.getenv("TERMSPACE_TEST_XEVENTS"):
+                xevents(self.window)
+            until(lambda: state.line == "git status")
+            self.assertNotIn("EXECUTED(status)", output(pane))
+            self.assertFalse(state.notebook_can_insert("git status"))
+            send(pane, "\x15sleep .4\n")
+            until(lambda: not state.foreground_shell())
+            self.assertFalse(state.notebook_can_insert("git status"))
+
+    def test_workspace_group_order_duplicate_and_delete_notebook(self):
+        from termspace.notebook import GLOBAL
+
+        ids = {}
+        for name in ("Alpha", "Beta"):
+            ids[name] = self.app.put_workspace(self.window.snapshot(name) | {"group": "Tests"})
+        nav = self.window.workspace_navigation
+        self.assertEqual([data["name"] for _, data in nav.groups()["Group · Tests"]], ["Alpha", "Beta"])
+        self.app.reorder_workspace(self.window, "Beta", "Alpha")
+        self.assertEqual([data["name"] for _, data in nav.groups()["Group · Tests"]], ["Beta", "Alpha"])
+        alpha = ids["Alpha"]
+        notes = self.app.notes.create(alpha, [("Project", "Only in Alpha", {})])
+
+        self.app.rename_workspace(self.window, "Alpha", duplicate=True)
+        duplicate = dialogs(self.window, "Duplicate workspace")[0]
+        entry = duplicate.get_content_area().get_last_child()
+        entry.set_text("Alpha with notes")
+        duplicate.response(2)
+        copied = model.workspace_id(self.app.catalog["workspaces"]["Alpha with notes"])
+        self.assertNotEqual(alpha, copied)
+        self.assertEqual([note["body"] for note in self.app.notes.load(copied).values()], ["Only in Alpha"])
+        self.app.rename_workspace(self.window, "Alpha", duplicate=True)
+        duplicate = dialogs(self.window, "Duplicate workspace")[0]
+        duplicate.get_content_area().get_last_child().set_text("Alpha layout")
+        duplicate.response(1)
+        self.assertEqual(self.app.notes.load(model.workspace_id(self.app.catalog["workspaces"]["Alpha layout"])), {})
+
+        self.app.activate_workspace("Alpha", self.window)
+        live = next(window for window in self.app.windows() if window.workspace_id == alpha)
+        shell = live.current().active.session
+        until(lambda: shell.state == "running")
+        self.app.delete_workspace(self.window, "Alpha")
+        dialogs(self.window, "Delete workspace?")[0].response(1)
+        self.assertEqual(self.app.config.load()["retained_notebooks"][alpha], "Alpha")
+        self.assertEqual(shell.state, "running")
+        self.assertEqual(self.app.notes.load(alpha), notes)
+        self.window.notebook_panel.open_scope(alpha)
+        self.assertEqual(self.window.notebook_panel.notes, notes)
+        self.window.notebook_panel.change_scope(GLOBAL)
+
+        self.app.delete_workspace(self.window, "Alpha with notes")
+        dialogs(self.window, "Delete workspace?")[0].response(2)
+        self.assertEqual(self.app.notes.load(copied), {})
+        self.assertNotIn("Alpha with notes", self.app.catalog["workspaces"])
+        self.assertFalse((self.app.notes.root / (copied + ".json.previous")).exists())
+
+    def test_workspace_switcher_activation_and_keyboard(self):
+        for name in ("Alpha", "Beta", "Robotics ROS"):
+            self.app.put_workspace(self.window.snapshot(name))
+        nav = self.window.workspace_navigation
+        dialog = nav.switcher()
+        search = dialog.get_content_area().get_first_child()
+        search.set_text("rbt R")
+        search.emit("activate")
+        self.assertEqual(len(self.app.windows()), 2)
+        self.assertTrue(self.app.workspace_windows("Robotics ROS"))
+        dialog = nav.switcher()
+        until(lambda: dialog.get_mapped())
+        if os.getenv("TERMSPACE_TEST_XEVENTS"):
+            search = dialog.get_content_area().get_first_child()
+            xevents(dialog, keys=(Gdk.KEY_Down,))
+            xevents(dialog, keys=(Gdk.KEY_Return,))
+            until(lambda: not dialog.get_visible())
+            self.assertTrue(self.app.workspace_windows("Alpha"))
+            dialog = nav.switcher()
+            until(lambda: dialog.get_mapped())
+            xevents(dialog, keys=(Gdk.KEY_Escape,))
+            until(lambda: not dialog.get_visible())
+        else:
+            dialog.destroy()
+
+    def test_notebook_section_status_snippet_and_resize(self):
+        from termspace import note_templates, notebook
+
+        panel = self.window.notebook_panel
+        terminal = self.pane.session.terminal
+        pid = self.pane.session.pid
+        self.window.workspace_navigation.toggle()
+        panel.set_visible(True)
+        until(lambda: panel.container.get_width() > 700 and not panel.panel.position_frame)
+        self.assertGreater(panel.panel.widget.get_width(), 280)
+        panel.container.set_position(panel.container.get_width() - 300)
+        until(lambda: self.app.config.load()["settings"]["notebook_sidebar_width"] == 300)
+        if os.getenv("TERMSPACE_TEST_XEVENTS"):
+            handle = panel.container.get_first_child().get_next_sibling()
+            until(lambda: handle.get_width() > 1)
+            _, bounds = handle.compute_bounds(self.window)
+            sx, sy = self.window.get_surface_transform()
+            xevents(self.window, drag=(int(bounds.get_x() + bounds.get_width() / 2 + sx),
+                                       int(bounds.get_y() + bounds.get_height() / 2 + sy), -25, 0))
+            until(lambda: self.app.config.load()["settings"]["notebook_sidebar_width"] == 325)
+        panel.create("Task", note_templates.body(note_templates.BUILTINS["Task Tracker"]))
+        panel.set_status()
+        status = dialogs(self.window, "Note status")[0]
+        status.get_content_area().get_first_child().set_selected(3)
+        status.response(1)
+        contents = panel.buffer.get_text(*panel.buffer.get_bounds(), False)
+        self.assertIn("Completed", contents)
+        panel.edit_sections()
+        sections = dialogs(self.window, "Edit Markdown sections")[0]
+        sections.response(1)
+        self.assertEqual(panel.buffer.get_text(*panel.buffer.get_bounds(), False), contents)
+        panel.buffer.set_text(contents + "\n/todo")
+        panel.buffer.place_cursor(panel.buffer.get_end_iter())
+        self.assertTrue(panel.slash_command(None, Gdk.KEY_Return, 0, Gdk.ModifierType(0)))
+        self.assertTrue(panel.buffer.get_text(*panel.buffer.get_bounds(), False).endswith("- [ ] \n"))
+        panel.buffer.undo()
+        self.assertTrue(panel.buffer.get_text(*panel.buffer.get_bounds(), False).endswith("/todo"))
+        panel.buffer.redo()
+        self.assertTrue(panel.buffer.get_text(*panel.buffer.get_bounds(), False).endswith("- [ ] \n"))
+        self.assertTrue(panel.flush())
+        self.assertIn("Completed", self.app.notes.load(notebook.GLOBAL)[panel.ident]["body"])
+        self.assertEqual(self.pane.session.pid, pid)
+        self.assertIs(self.pane.session.terminal, terminal)

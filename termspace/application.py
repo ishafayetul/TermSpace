@@ -5,6 +5,8 @@ import os
 import platform
 from pathlib import Path
 from string import Template
+from time import time
+from uuid import uuid4
 
 import gi
 
@@ -12,6 +14,8 @@ from . import APP_ID, VERSION, appearance, model, themes
 from .dialogs import ask, choose_file, message, prompt
 from .layout import panes
 from .native import Gdk, Gio, GLib, Gtk, Vte
+from .assist_view import keymap as assistance_keys
+from . import notebook
 from .preferences import accelerator_map, preferences, select
 from .store import Store, catalog, export_file, import_file, xdg
 from .window import Window
@@ -25,9 +29,11 @@ class Application(Gtk.Application):
             flags |= Gio.ApplicationFlags.NON_UNIQUE
         super().__init__(application_id=APP_ID, flags=flags)
         self.parse = parse
-        self.config = config or Store()
+        self.config = config or Store(backup=True)
         self.state = state or Store(xdg("XDG_STATE_HOME", Path.home() / ".local/state") / "termspace",
                                     "layout.json")
+        self.notes = notebook.NotebookStore(self.state.root / "notebooks")
+        self.templates = notebook.TemplateStore(self.notes.root)
         self.catalog = catalog({"schema_version": 1})
         self.settings = self.catalog["settings"]
         self.keys = accelerator_map(self.settings["shortcuts"])
@@ -95,7 +101,9 @@ class Application(Gtk.Application):
                     data = self.state.load()
                     if "tabs" in data:
                         saved = model.workspace(data, self.settings["limits"])
-                        self.open_layout(saved)
+                        ident = saved.get("id", "")
+                        name = self.workspace_name(ident)
+                        self.open_layout(saved, workspace_ref=(ident, name) if name else None)
                         return
                 if self.settings["default_workspace"]:
                     self.load_workspace(self.settings["default_workspace"], None, review=False)
@@ -113,14 +121,15 @@ class Application(Gtk.Application):
             self.error(self.windows()[0] if self.windows() else None, "Could not open window", exc)
             return None
 
-    def build_window(self, data=None, commands=None, *, cwd="", blank=False):
+    def build_window(self, data=None, commands=None, *, cwd="", blank=False, workspace_ref=None):
         limits = self.settings["limits"]
         model.require(len(self.windows()) < limits["windows"], "Window limit reached.")
         count = sum(1 for tab in data["tabs"] for _ in model.leaves(tab["layout"])) if data else int(not blank)
         model.require(self.pane_count() + count <= limits["panes"], "Pane limit reached.")
         self.started = True
-        window = Window(self, data, commands, cwd=cwd, blank=blank)
+        window = Window(self, data, commands, cwd=cwd, blank=blank, workspace_ref=workspace_ref)
         window.present()
+        self.refresh_workspaces()
         self.refresh_styles()
         if (active := window.current()) is not None:
             active.focus()
@@ -132,6 +141,8 @@ class Application(Gtk.Application):
 
     def move_tab(self, tab):
         source = tab.window
+        if len(source.tabs) == 1 and not source.flush_notebook():
+            return
         target = self.open_window(blank=True)
         if target is None:
             return
@@ -144,9 +155,11 @@ class Application(Gtk.Application):
         for pane in panes(tab.tree):
             pane.apply_settings()
         if not source.tabs:
+            target.associate_workspace(source.workspace_id, source.workspace_name)
             source.dispose_sessions()
             source.destroy()
             self.refresh_styles()
+            self.refresh_workspaces()
 
     def builtin_profiles(self) -> dict:
         named = {name: model.PROFILE | {"shell": executable}
@@ -189,19 +202,92 @@ class Application(Gtk.Application):
     def load_catalog(self, value: dict) -> None:
         settings = model.settings(value["settings"])
         keys = accelerator_map(settings["shortcuts"])
+        assistance_keys(settings["assistance"], keys if settings["assistance"]["enabled"] else {})
         self.catalog, self.settings, self.keys = value | {"settings": settings}, settings, keys
 
     def transaction(self, change) -> None:
         def mutate(raw):
             value = catalog(raw)
-            accelerator_map(value["settings"]["shortcuts"])
             change(value)
             value = catalog(value)
+            settings = value["settings"]
+            keys = accelerator_map(settings["shortcuts"])
+            assistance_keys(settings["assistance"], keys if settings["assistance"]["enabled"] else {})
+            if settings["assistance"] == model.ASSISTANCE:
+                del settings["assistance"]
             if value["settings"]["background_opacity"] == 100:
                 # Omit the default so older releases can still read the catalog.
                 del value["settings"]["background_opacity"]
             return value
         self.load_catalog(self.config.update(mutate))
+        self.refresh_workspaces()
+
+    def workspace_name(self, ident):
+        return next((name for name, data in self.catalog["workspaces"].items()
+                     if model.workspace_id(data) == ident), "")
+
+    def workspace_windows(self, name):
+        data = self.catalog["workspaces"].get(name)
+        if not data:
+            return []
+        ident = model.workspace_id(data)
+        return [window for window in self.windows()
+                if window.workspace_id == ident and window.has_live_sessions()]
+
+    def refresh_workspaces(self):
+        for window in self.windows():
+            if hasattr(window, "workspace_navigation"):
+                window.workspace_navigation.refresh()
+            if hasattr(window, "notebook_panel"):
+                window.notebook_panel.update_scope_menu()
+
+    def activate_workspace(self, name, parent, *, mode="focus"):
+        def open_selected():
+            active = self.workspace_windows(name)
+            if mode == "focus" and active:
+                target = parent if parent in active else active[0]
+                target.present()
+                if tab := target.current():
+                    tab.focus()
+                self.record_workspace_open(name, target.workspace_id, parent)
+                return target
+            return self.load_workspace(name, parent, review=True, replace_window=mode == "current")
+        return self.workspace_operation(parent, open_selected)
+
+    def record_workspace_open(self, name, ident, parent):
+        def change(value):
+            data = value["workspaces"].get(name)
+            model.require(data is not None and model.workspace_id(data) == ident,
+                          "Workspace changed while it was opening.")
+            data.update(last_opened=int(time()))
+        self.workspace_operation(parent, lambda: self.transaction(change),
+                                 title="Could not record recent workspace")
+
+    def workspace_metadata(self, parent, name, **fields):
+        def change(value):
+            model.require(name in value["workspaces"], "Workspace was not found.")
+            value["workspaces"][name].update(fields)
+        self.workspace_operation(parent, lambda: self.transaction(change))
+
+    def reorder_workspace(self, parent, source, destination):
+        def change(value):
+            items = value["workspaces"]
+            model.require(source in items and destination in items, "Workspace was not found.")
+            first, last = items[source], items[destination]
+            group = first.get("group", "")
+            pinned = bool(first.get("pinned"))
+            model.require(pinned == bool(last.get("pinned")) and (pinned or group == last.get("group", "")),
+                          "Reorder within a group or within pinned workspaces.")
+            ordered = sorted((entry for entry in items.values()
+                              if bool(entry.get("pinned")) == pinned and (pinned or entry.get("group", "") == group)),
+                             key=lambda entry: (entry.get("order", 128), entry["name"].casefold()))
+            index = ordered.index(last)
+            ordered.remove(first)
+            ordered.insert(index, first)
+            for order, entry in enumerate(ordered):
+                entry["order"] = order
+        if source != destination:
+            self.workspace_operation(parent, lambda: self.transaction(change))
 
     def available_themes(self):
         return (*themes.NAMES, *sorted(self.catalog.get("themes", {}), key=str.casefold))
@@ -329,18 +415,22 @@ class Application(Gtk.Application):
         if not self.settings["restore_layout"] or not window.tabs:
             return
         try:
-            snapshot = model.workspace(window.snapshot(window.workspace_name or "Previous layout"), self.settings["limits"])
+            snapshot = window.snapshot(window.workspace_name or "Previous layout")
+            if window.workspace_id:
+                snapshot["id"] = window.workspace_id
+            snapshot = model.workspace(snapshot, self.settings["limits"])
             self.state.update(lambda _value: snapshot)
         except (OSError, model.Invalid) as exc:
             self.startup_error = self.error_text(exc)
 
-    def open_layout(self, data: dict, commands: dict | None = None):
-        return self.build_window(data, commands)
+    def open_layout(self, data: dict, commands: dict | None = None, *, workspace_ref=None):
+        return self.build_window(data, commands, workspace_ref=workspace_ref)
 
     def load_workspace(self, name: str, parent, *, review: bool, replace_window: bool = False):
         if name not in self.catalog["workspaces"]:
             raise model.Invalid("Workspace was not found.")
         workspace = model.workspace(self.catalog["workspaces"][name], self.settings["limits"])
+        ident = model.workspace_id(workspace)
         prepared = {}
         details = []
         for tab in workspace["tabs"]:
@@ -361,33 +451,40 @@ class Application(Gtk.Application):
         def open_selected(approved):
             def open_window():
                 try:
-                    if not replace_window:
-                        self.open_layout(workspace, prepared if approved else None)
+                    if parent and parent.closed:
                         return
-                    remaining = self.pane_count() - sum(1 for tab in parent.tabs for _ in panes(tab.tree))
-                    incoming = sum(1 for tab in workspace["tabs"] for _ in model.leaves(tab["layout"]))
-                    model.require(remaining + incoming <= self.settings["limits"]["panes"], "Pane limit reached.")
-                    parent.hide_search(focus=False)
-                    for tab in parent.tabs[:]:
-                        parent.detach_tab(tab)
-                        tab.close()
-                    parent.workspace_name = workspace["name"]
-                    parent.theme_name = workspace["terminal_theme"]
-                    parent.appearance = workspace["appearance"]
-                    parent.title_text = workspace["window_title"]
-                    parent.set_title(parent.title_text or "TermSpace")
-                    parent.set_default_size(workspace["width"], workspace["height"])
-                    parent.maximize() if workspace["maximized"] else parent.unmaximize()
-                    for tab in workspace["tabs"]:
-                        parent.add_tab(tab, commands=prepared if approved else None, focus=False)
-                    parent.notebook.set_current_page(0)
-                    self.refresh_styles()
+                    if not replace_window:
+                        target = self.open_layout(workspace, prepared if approved else None,
+                                                  workspace_ref=(ident, name))
+                    else:
+                        remaining = self.pane_count() - sum(1 for tab in parent.tabs for _ in panes(tab.tree))
+                        incoming = sum(1 for tab in workspace["tabs"] for _ in model.leaves(tab["layout"]))
+                        model.require(remaining + incoming <= self.settings["limits"]["panes"], "Pane limit reached.")
+                        if not parent.flush_notebook():
+                            return
+                        parent.hide_search(focus=False)
+                        for tab in parent.tabs[:]:
+                            parent.detach_tab(tab)
+                            tab.close()
+                        parent.associate_workspace(ident, self.workspace_name(ident) or name)
+                        parent.theme_name = workspace["terminal_theme"]
+                        parent.appearance = workspace["appearance"]
+                        parent.title_text = workspace["window_title"]
+                        parent.set_title(parent.title_text or "TermSpace")
+                        parent.set_default_size(workspace["width"], workspace["height"])
+                        parent.maximize() if workspace["maximized"] else parent.unmaximize()
+                        for tab in workspace["tabs"]:
+                            parent.add_tab(tab, commands=prepared if approved else None, focus=False)
+                        parent.notebook.set_current_page(0)
+                        self.refresh_styles()
+                        target = parent
+                    self.record_workspace_open(self.workspace_name(ident) or name, ident, target)
                 except (OSError, model.Invalid) as exc:
                     if not parent:
                         raise
                     self.error(parent, "Could not open workspace", exc)
             if replace_window:
-                parent.confirm([pane for tab in parent.tabs for pane in panes(tab.tree)], open_window)
+                parent.confirm([pane for tab in parent.tabs for pane in panes(tab.tree)], open_window, force=True)
             else:
                 open_window()
 
@@ -404,10 +501,13 @@ class Application(Gtk.Application):
         def save(name):
             def store():
                 clean = model.label(name)
-                self.put_workspace(parent.snapshot(clean, tab), replace=update)
-                if tab is None:
-                    parent.workspace_name = clean
-                    parent.refresh_status()
+                associate = tab is None and (not update or update == parent.workspace_name)
+                if associate and not parent.flush_notebook():
+                    return
+                ident = self.put_workspace(parent.snapshot(clean, tab), replace=update)
+                if associate:
+                    parent.associate_workspace(ident, clean)
+                    self.refresh_workspaces()
             self.workspace_operation(parent, store)
         if update:
             ask(parent, "Update workspace?", f"Replace the saved layout for {update} with this window?",
@@ -424,12 +524,19 @@ class Application(Gtk.Application):
             name = clean["name"]
             model.require(name not in workspaces or name == replace, "A workspace with this name exists.")
             model.require(not replace or replace in workspaces, "The workspace was already removed.")
+            previous = workspaces.get(replace)
             if replace and replace != name:
                 del workspaces[replace]
                 if value["settings"]["default_workspace"] == replace:
                     value["settings"]["default_workspace"] = name
-            workspaces[name] = clean
+            previous = previous or {}
+            metadata = {key: previous[key] for key in model.WORKSPACE_LOCAL | {"icon", "accent", "group"}
+                        if key in previous}
+            ident = model.workspace_id(previous) if previous else uuid4().hex
+            workspaces[name] = {key: value for key, value in clean.items() if key not in model.WORKSPACE_LOCAL}
+            workspaces[name].update(metadata, id=ident)
         self.transaction(change)
+        return model.workspace_id(self.catalog["workspaces"][clean["name"]])
 
     def workspace_operation(self, parent, callback, *, title="Workspace action failed"):
         try:
@@ -483,32 +590,122 @@ class Application(Gtk.Application):
         dialog.present()
 
     def rename_workspace(self, parent, name, *, duplicate):
-        prompt(parent, "Duplicate workspace" if duplicate else "Rename workspace", name,
-               lambda text: self.workspace_operation(parent, lambda: self.put_workspace(
-                   dict(self.catalog["workspaces"][name], name=model.label(text)),
-                   replace="" if duplicate else name)))
+        def rename(text, copy_notes=False):
+            original = self.catalog["workspaces"].get(name)
+            model.require(original is not None, "Workspace was not found.")
+            data = dict(original, name=model.label(text))
+            if not copy_notes:
+                self.put_workspace(data, replace="" if duplicate else name)
+                return
+            ident = model.workspace_id(original)
+            if not self.flush_workspace_notes(ident):
+                return
+            items = self.notes.load(ident)
+
+            def copy(redact):
+                entries = []
+                for note in items.values():
+                    clean = notebook.redact if redact else lambda value: value
+                    entries.append((clean(note["title"])[:80], clean(note["body"]),
+                                    {"tags": [clean(tag)[:80] for tag in note["tags"]], "pinned": note["pinned"]}))
+                target = self.put_workspace(data)
+                if entries:
+                    self.notes.create(target, entries)
+            self.review_notebook(parent, items, "Copy", copy)
+
+        if duplicate:
+            ask(parent, "Duplicate workspace", "Choose whether to copy its Notebook.",
+                [(Gtk.ResponseType.CANCEL, "Cancel"), (1, "Duplicate layout"), (2, "Duplicate with Notebook")],
+                lambda answer, text: self.workspace_operation(parent, lambda: rename(text, answer == 2))
+                if answer in (1, 2) else None, text=(name + " copy")[:80])
+        else:
+            prompt(parent, "Rename workspace", name,
+                   lambda text: self.workspace_operation(parent, lambda: rename(text)))
+
+    def flush_workspace_notes(self, ident):
+        for window in self.windows():
+            if window.notebook_panel.scope == ident and not window.flush_notebook():
+                window.present()
+                return False
+        return True
+
+    def review_notebook(self, parent, items, action, proceed):
+        def perform(redact=False):
+            return self.workspace_operation(parent, lambda: proceed(redact))
+
+        if any(notebook.sensitive("\n".join([note["title"], note["body"], *note["tags"]]))
+               for note in items.values()):
+            ask(parent, "Possible credentials", "Some notes contain possible credentials.",
+                [(Gtk.ResponseType.CANCEL, "Cancel"), (1, f"{action} as entered"),
+                 (2, f"Redact and {action.lower()}")],
+                lambda answer, _: perform(answer == 2) if answer in (1, 2) else None)
+        else:
+            perform()
 
     def delete_workspace(self, parent, name):
-        def delete():
+        data = self.catalog["workspaces"].get(name)
+        if not data:
+            return
+        ident = model.workspace_id(data)
+
+        def delete(retain):
             def change(value):
-                value["workspaces"].pop(name, None)
+                current = value["workspaces"].get(name)
+                model.require(current is not None and model.workspace_id(current) == ident,
+                              "Workspace changed before deletion.")
+                del value["workspaces"][name]
+                if retain:
+                    value.setdefault("retained_notebooks", {})[ident] = name
                 if value["settings"]["default_workspace"] == name:
                     value["settings"]["default_workspace"] = ""
             self.transaction(change)
-        ask(parent, "Delete workspace?", f"Remove {name} from saved workspaces?",
-            [(Gtk.ResponseType.CANCEL, "Cancel"), (1, "Delete")],
-            lambda answer, _: self.workspace_operation(parent, delete) if answer == 1 else None)
+
+        def remove(answer):
+            if not self.flush_workspace_notes(ident):
+                return
+            if answer == 1:
+                delete(True)
+                return
+            items = self.notes.load(ident)
+            if answer == 2:
+                latest = catalog(self.config.load())["workspaces"].get(name)
+                model.require(latest is not None and model.workspace_id(latest) == ident,
+                              "Workspace changed before deletion.")
+                self.notes.delete_scope(ident, items)
+                delete(False)
+                for window in self.windows():
+                    if window.notebook_panel.scope == ident:
+                        window.notebook_panel.associate("")
+            elif answer == 3:
+                def choose(redact):
+                    clean = [note | {"title": notebook.redact(note["title"]), "body": notebook.redact(note["body"])}
+                             if redact else note for note in items.values()]
+                    body = "\n\n---\n\n".join(notebook.markdown(note) for note in clean)
+
+                    def export(path):
+                        notebook.export_text(path, body, limit=notebook.SCOPE_BYTES)
+                        delete(True)
+                    choose_file(parent, save=True, name="termspace-notebook.md", extension="md", kind="Notebook",
+                                callback=lambda path: self.workspace_operation(parent, lambda: export(path)))
+                self.review_notebook(parent, items, "Export", choose)
+
+        ask(parent, "Delete workspace?", f"Remove {name} from saved workspaces. Its live terminals stay open.",
+            [(Gtk.ResponseType.CANCEL, "Cancel"), (1, "Retain Notebook"), (3, "Export and retain Notebook"),
+             (2, "Delete Notebook")],
+            lambda answer, _: self.workspace_operation(parent, lambda: remove(answer))
+            if answer in (1, 2, 3) else None)
 
     def export_workspace(self, parent, name):
-        data = self.catalog["workspaces"][name]
+        data = {key: value for key, value in self.catalog["workspaces"][name].items()
+                if key not in model.WORKSPACE_LOCAL}
         choose_file(parent, save=True, name="termspace-workspace.json",
                     callback=lambda path: self.workspace_operation(parent, lambda: export_file(
-                        path, data, self.settings["limits"]["file_bytes"])))
+                        path, data, self.settings["limits"]["file_bytes"], strict=True)))
 
     def import_workspace(self, parent):
         def load(path):
             limits = self.settings["limits"]
-            raw = import_file(path, limits["file_bytes"])
+            raw = import_file(path, limits["file_bytes"], strict=True)
             data = model.workspace(raw, limits, imported=True)
             items = [pane for tab in data["tabs"] for pane in model.leaves(tab["layout"])]
             preview = "\n".join(f"{pane['name'] or 'Terminal'}  •  "

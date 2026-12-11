@@ -6,16 +6,18 @@ from . import model, themes
 from .dialogs import ask, message, prompt
 from .layout import Tab, Split, button, menu, panes, replace
 from .native import Gdk, Gio, GLib, Gtk, Pango, Vte
+from .notebook_view import NotebookPanel
 from .preferences import accelerator_pair
 from .terminal import background_alpha
+from .workspace_view import WorkspaceNavigation
 
 
 class Window(Gtk.ApplicationWindow):
     def __init__(self, app, data: dict | None = None, commands: dict | None = None,
-                 *, cwd: str = "", blank: bool = False):
+                 *, cwd: str = "", blank: bool = False, workspace_ref=None):
         super().__init__(application=app, title="TermSpace")
         self.app = app
-        self.workspace_name = (data or {}).get("name", "")
+        self.workspace_id, self.workspace_name = workspace_ref or ("", (data or {}).get("name", ""))
         self.theme_name = (data or {}).get("terminal_theme", "")
         self.appearance = (data or {}).get("appearance", {})
         self.style_name = "workspace-" + uuid4().hex
@@ -33,7 +35,8 @@ class Window(Gtk.ApplicationWindow):
         self.layout = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         self.set_child(self.layout)
         header = Gtk.HeaderBar(css_classes=["app-header"])
-        heading = Gtk.Label(label=self.get_title(), css_classes=["wordmark"], width_chars=22, max_width_chars=48, ellipsize=Pango.EllipsizeMode.END)
+        heading = Gtk.Label(label=self.get_title(), css_classes=["wordmark"], max_width_chars=24,
+                            ellipsize=Pango.EllipsizeMode.END)
         self.connect("notify::title", lambda *_: heading.set_text(self.get_title()))
         header.set_title_widget(heading)
         self.set_titlebar(header)
@@ -56,10 +59,17 @@ class Window(Gtk.ApplicationWindow):
         ]))
         header.pack_end(button("preferences-system-symbolic", "Settings", lambda: self.app.preferences(self)))
         header.pack_end(self.quick)
+        self.workspace_navigation = WorkspaceNavigation(self, header)
+        self.notebook_panel = NotebookPanel(self, header)
+        self.terminal_area = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, hexpand=True, vexpand=True)
+        self.terminal_area.set_size_request(240, -1)
+        self.layout.append(self.workspace_navigation.container)
+        self.workspace_navigation.container.set_end_child(self.notebook_panel.container)
+        self.notebook_panel.container.set_start_child(self.terminal_area)
         self.notebook = Gtk.Notebook(scrollable=True, hexpand=True, vexpand=True, css_classes=["terminal-tabs"])
         self.notebook.connect("switch-page", self.switched)
         self.notebook.connect("page-reordered", self.reordered)
-        self.layout.append(self.notebook)
+        self.terminal_area.append(self.notebook)
         self.build_search()
         status = Gtk.Box(spacing=10, css_classes=["status-bar"])
         status.append(Gtk.Image(icon_name="utilities-terminal-symbolic"))
@@ -83,6 +93,8 @@ class Window(Gtk.ApplicationWindow):
                 self.maximize()
         elif not blank:
             self.add_tab(cwd=cwd, focus=False)
+        if self.notebook_panel.panel.widget.get_visible():
+            self.notebook_panel.reload()
         self.refresh_status()
 
     def install_actions(self):
@@ -100,6 +112,10 @@ class Window(Gtk.ApplicationWindow):
             # For example, the French AZERTY layout requires Shift to produce 0.
             action = self.app.keys.get(accelerator_pair(key, control))
         if action:
+            focus = self.get_focus()
+            if (focus and focus.is_ancestor(self.notebook_panel.panel.widget) and
+                    action in {"copy", "paste", "search", "close-pane", "rename-pane"}):
+                return False
             self.activate_action(f"win.{action}", None)
             return True
         return False
@@ -111,6 +127,20 @@ class Window(Gtk.ApplicationWindow):
             return next((tab for tab in self.tabs if tab.page is page), None)
         return None
 
+    def associate_workspace(self, ident, name):
+        changed = ident != self.workspace_id
+        self.workspace_id, self.workspace_name = ident, name
+        if changed:
+            self.notebook_panel.associate(ident)
+        self.refresh_status()
+
+    def has_live_sessions(self):
+        return any(pane.session.state in ("starting", "running")
+                   for tab in self.tabs for pane in panes(tab.tree))
+
+    def flush_notebook(self):
+        return self.notebook_panel.flush()
+
     def perform(self, action: str) -> None:
         tab = self.current()
         pane = tab.active if tab else None
@@ -120,6 +150,20 @@ class Window(Gtk.ApplicationWindow):
             self.add_tab()
         elif action == "save-workspace":
             self.app.save_workspace(self)
+        elif action == "workspace-switcher":
+            self.workspace_navigation.switcher()
+        elif action == "workspace-sidebar":
+            self.workspace_navigation.toggle()
+        elif action == "notebook-sidebar":
+            self.notebook_panel.toggle()
+        elif action == "notebook-new":
+            self.notebook_panel.new_note()
+        elif action == "notebook-search":
+            self.notebook_panel.set_visible(True)
+            self.notebook_panel.back()
+        elif action == "notebook-preview":
+            self.notebook_panel.set_visible(True)
+            self.notebook_panel.show_preview()
         elif action == "fullscreen":
             self.unfullscreen() if self.is_fullscreen() else self.fullscreen()
         elif action in ("next-tab", "prev-tab") and self.tabs:
@@ -245,6 +289,10 @@ class Window(Gtk.ApplicationWindow):
         tab = self.current()
         pane = tab.active if tab else None
         count = sum(session.session.state in ("running", "starting") for tab in self.tabs for session in panes(tab.tree))
+        live = bool(count)
+        if self.workspace_id and getattr(self, "_workspace_live", None) != live:
+            self._workspace_live = live
+            self.app.refresh_workspaces()
         workspace = self.workspace_name or "Unsaved workspace"
         self.status.set_text(f"{workspace}   ·   {count} active terminal" + ("" if count == 1 else "s"))
         for state in ("running", "starting", "failed", "exited"):
@@ -297,11 +345,11 @@ class Window(Gtk.ApplicationWindow):
         select(self, "New tab with profile", names, "Open tab",
                lambda index: self.add_tab(profile=names[index]))
 
-    def confirm(self, sessions, perform) -> None:
+    def confirm(self, sessions, perform, *, force=False) -> None:
         active = any(pane.session.state in ("starting", "running") for pane in sessions)
         if self.confirming:
             return
-        if not active or not self.app.settings["confirm_close"]:
+        if not active or not (force or self.app.settings["confirm_close"]):
             perform()
             return
         self.confirming = True
@@ -344,14 +392,19 @@ class Window(Gtk.ApplicationWindow):
             return False
 
         def close():
+            if not self.flush_notebook():
+                return
             self.app.remember_window(self)
             self.dispose_sessions()
             self.destroy()
             self.app.refresh_styles()
+            self.app.refresh_workspaces()
         self.confirm([pane for tab in self.tabs for pane in panes(tab.tree)], close)
         return True
 
     def dispose_sessions(self) -> None:
+        self.workspace_navigation.panel.close()
+        self.notebook_panel.close()
         self.closed = True
         self.hide_search(focus=False)
         for tab in self.tabs[:]:

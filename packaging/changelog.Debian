@@ -1,3 +1,11 @@
+termspace (1.2.0) unstable; urgency=medium
+
+  * Add the local Developer Notebook and workspace switcher.
+  * Add opt-in Bash 5.2 command assistance.
+  * Build the Ubuntu 24.04 package for amd64.
+
+ -- TermSpace contributors <35392326+ishafayetul@users.noreply.github.com>  Fri, 11 Dec 2026 09:14:00 +0000
+
 termspace (1.1.0) unstable; urgency=medium
 
   * Redesign the GTK interface and add live themes and terminal font controls.

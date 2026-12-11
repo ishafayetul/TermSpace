@@ -8,7 +8,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from uuid import uuid4
 
-from .model import HARD_LIMITS, Invalid, custom_theme, decode, label, mapping, profile, require, settings, workspace
+from .model import (HARD_LIMITS, Invalid, custom_theme, decode, identifier, label, mapping, profile, require,
+                    settings, workspace, workspace_id)
 from .themes import ALIASES, NAMES
 
 DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
@@ -89,7 +90,7 @@ def xdg(variable: str, fallback: Path) -> Path:
 
 
 def catalog(data: dict) -> dict:
-    mapping(data, {"schema_version", "settings", "workspaces", "profiles", "themes"})
+    mapping(data, {"schema_version", "settings", "workspaces", "profiles", "themes", "retained_notebooks"})
     require(type(data.get("schema_version")) is int and data["schema_version"] == 1,
             "Unsupported catalog schema.")
     result = {"schema_version": 1, "settings": settings(data.get("settings", {})),
@@ -99,6 +100,7 @@ def catalog(data: dict) -> dict:
                   "profiles": lambda value: profile(value, check_paths=False), "themes": custom_theme}
     for key, validate in validators.items():
         items = result[key]
+        ids = set()
         require(type(items) is dict and len(items) <= 128, "Invalid catalog entries.")
         for name, value in items.items():
             require(label(name) == name, "Invalid catalog entry name.")
@@ -107,13 +109,27 @@ def catalog(data: dict) -> dict:
             clean = validate(value)
             if key == "workspaces":
                 require(clean["name"] == name, "Workspace catalog name does not match its entry.")
+                ident = workspace_id(clean)
+                require(ident not in ids, "Duplicate workspace identifier.")
+                ids.add(ident)
+    retained = data.get("retained_notebooks", {})
+    require(type(retained) is dict and len(retained) <= 256, "Too many retained Notebooks.")
+    active_ids = {workspace_id(entry) for entry in result["workspaces"].values()}
+    for ident, name in retained.items():
+        require(identifier(ident) not in active_ids and label(name) == name,
+                "Invalid retained Notebook association.")
+    if retained:
+        result["retained_notebooks"] = retained
     return result
 
 
 class Store:
-    def __init__(self, root: Path | None = None, filename: str = "catalog.json"):
+    def __init__(self, root: Path | None = None, filename: str = "catalog.json", *,
+                 size=HARD_LIMITS["file_bytes"], backup=False):
         self.root = root or xdg("XDG_CONFIG_HOME", Path.home() / ".config") / "termspace"
         self.filename = filename
+        self.size = size
+        self.backup = backup
 
     @contextmanager
     def folder(self):
@@ -140,13 +156,13 @@ class Store:
             fd = os.open(self.filename, READ, dir_fd=folder)
         except FileNotFoundError:
             return {"schema_version": 1}
-        return read(fd, HARD_LIMITS["file_bytes"], private=True)
+        return read(fd, self.size, private=True)
 
     def load(self) -> dict:
         with self.folder() as folder:
             return self._read(folder)
 
-    def update(self, operation) -> dict:
+    def update(self, operation, *, discard_backup=False) -> dict:
         with self.folder() as folder:
             lock = os.open(".lock", READ | os.O_CREAT, 0o600, dir_fd=folder)
             try:
@@ -155,22 +171,36 @@ class Store:
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError as exc:
                     raise Invalid("Another TermSpace window is saving. Try again.") from exc
-                data = operation(self._read(folder))
-                content = encode(data, HARD_LIMITS["file_bytes"])
-                name = ".tmp-" + uuid4().hex
-                fd = os.open(name, CREATE, 0o600, dir_fd=folder)
-                try:
-                    with os.fdopen(fd, "wb") as stream:
-                        stream.write(content)
-                        stream.flush()
-                        os.fsync(stream.fileno())
-                    os.replace(name, self.filename, src_dir_fd=folder, dst_dir_fd=folder)
-                    os.fsync(folder)
-                finally:
+                previous = self._read(folder)
+                backup = (encode(previous, self.size)
+                          if self.backup and not discard_backup and previous != {"schema_version": 1} else None)
+                data = operation(previous)
+                content = encode(data, self.size)
+                if backup:
+                    self._replace(folder, self.filename + ".previous", backup)
+                if discard_backup:
                     try:
-                        os.unlink(name, dir_fd=folder)
+                        os.unlink(self.filename + ".previous", dir_fd=folder)
                     except FileNotFoundError:
                         pass
+                self._replace(folder, self.filename, content)
+                os.fsync(folder)
                 return data
             finally:
                 os.close(lock)
+
+    @staticmethod
+    def _replace(folder, destination, content):
+        name = ".tmp-" + uuid4().hex
+        fd = os.open(name, CREATE, 0o600, dir_fd=folder)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(content)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(name, destination, src_dir_fd=folder, dst_dir_fd=folder)
+        finally:
+            try:
+                os.unlink(name, dir_fd=folder)
+            except FileNotFoundError:
+                pass

@@ -63,7 +63,13 @@ class Pane:
                                start=False)
         body = Gtk.Box()
         terminal = self.session.terminal
-        body.append(terminal)
+        assistance = tab.window.app.settings["assistance"]
+        if assistance["enabled"] and assistance["bash"]:
+            surface = Gtk.Overlay(child=terminal, hexpand=True, vexpand=True)
+            body.append(surface)
+            self.session.assistance.attach(surface)
+        else:
+            body.append(terminal)
         scrollbar = Gtk.Scrollbar(orientation=V, adjustment=terminal.get_vadjustment(),
                                   css_classes=["terminal-scrollbar"])
         body.append(scrollbar)
@@ -117,7 +123,23 @@ class Pane:
         return actions
 
     def context(self, terminal, _context) -> None:
-        terminal.set_context_menu_model(menu(terminal, "pane", self.actions()))
+        actions = self.actions()
+        if terminal.get_has_selection():
+            actions[1:1] = [(label, lambda kind=kind: self.capture(kind)) for label, kind in (
+                ("Append selection to current note", "current"),
+                ("Append selection to another note…", "another"),
+                ("Create note from selection…", "new"),
+                ("Save selection as command…", "Command"),
+                ("Save selection as terminal output…", "Terminal output"),
+                ("Create troubleshooting note…", "Troubleshooting"),
+            )]
+        terminal.set_context_menu_model(menu(terminal, "pane", actions))
+
+    def capture(self, kind):
+        terminal = self.session.terminal
+        if terminal.get_has_selection():
+            text = terminal.get_text_selected(Vte.Format.TEXT) or ""
+            self.tab.window.notebook_panel.capture(text, kind)
 
     def link_click(self, gesture, _count, x, y) -> None:
         state = gesture.get_current_event_state()
